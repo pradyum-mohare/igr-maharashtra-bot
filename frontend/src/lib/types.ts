@@ -63,6 +63,8 @@ export interface JobSummary {
   created_at: string;
   updated_at: string;
   record_count: number;
+  captcha_method?: string | null;
+  captcha_attempts?: number;
 }
 
 export interface JobDetail extends JobSummary {

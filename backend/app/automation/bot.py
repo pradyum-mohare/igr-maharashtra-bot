@@ -5,7 +5,7 @@ import base64
 import re
 from datetime import datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 from playwright.async_api import async_playwright, BrowserContext, Dialog, Page
 
 from app.automation.parser import match_dropdown_option, parse_index_ii_text
@@ -14,6 +14,15 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import AutomationLog, DocumentFile, PropertyRecord, SearchJob
 from app.services.storage import storage_service
+
+try:
+    from app.captcha.ocr_solver import solve_captcha
+    OCR_AVAILABLE = True
+except Exception:  # model/onnxruntime missing -> manual only
+    OCR_AVAILABLE = False
+
+OCR_MAX_SUBMISSIONS = 2  # OCR-filled submits per job before forcing manual
+OCR_READ_TRIES = 3       # free re-reads (wrong length) per submit
 
 
 class JobCancelledError(Exception):
@@ -24,6 +33,9 @@ class IGRPortalBot:
     def __init__(self, job_id: UUID):
         self.job_id = job_id
         self.last_dialog_message: str | None = None
+        self._ocr_submissions = 0
+        # (png bytes, typed text, method) of the CAPTCHA most recently typed into the form
+        self._last_captcha: tuple[bytes, str, str] | None = None
 
     def _log(self, message: str, level: str = "INFO", step: str | None = None):
         db = SessionLocal()
@@ -451,8 +463,86 @@ class IGRPortalBot:
 
         raise RuntimeError("Failed to capture cropped CAPTCHA image from portal.")
 
+    # ------------------------------------------------------------------
+    # OCR helpers
+    # ------------------------------------------------------------------
+    async def _reload_captcha_image(self, img_loc) -> None:
+        """Cache-busting reload of the CAPTCHA <img> source."""
+        try:
+            await img_loc.evaluate(
+                """(el) => {
+                    const base = el.src.split('&r=')[0];
+                    el.src = base + (base.includes('?') ? '&' : '?') + 'r=' + Date.now();
+                }"""
+            )
+        except Exception:
+            pass
+
+    def _record_captcha_method(self, method: str) -> None:
+        """Store how the latest CAPTCHA was solved ('ocr' | 'manual') and bump the attempt counter."""
+        db = SessionLocal()
+        try:
+            job = db.query(SearchJob).filter(SearchJob.id == self.job_id).first()
+            if job:
+                job.captcha_method = method
+                job.captcha_attempts = (job.captcha_attempts or 0) + 1
+                db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+
+    def _save_verified_captcha(self) -> None:
+        """Save the CAPTCHA image + typed text. Call only after the portal accepted it,
+        so the filename label is guaranteed correct (builds a test/training set)."""
+        if not self._last_captcha:
+            return
+        png, text, _method = self._last_captcha
+        self._last_captcha = None
+        try:
+            out_dir = Path("captcha_data")
+            out_dir.mkdir(exist_ok=True)
+            label = re.sub(r"[^A-Z0-9]", "", text.upper())
+            if label:
+                (out_dir / f"{label}_{uuid4().hex[:6]}.png").write_bytes(png)
+        except Exception:
+            pass
+
+    async def _try_auto_ocr(self, page: Page, img_loc, input_loc) -> bool:
+        """Read the CAPTCHA with OCR and type it into the input. Returns True if text was typed."""
+        for n in range(OCR_READ_TRIES):
+            self._check_cancelled()
+            try:
+                png = await self._capture_captcha_bytes(page, img_loc)
+                text = await asyncio.to_thread(solve_captcha, png)
+            except Exception as exc:
+                self._log(
+                    f"OCR error ({type(exc).__name__}); falling back to manual.",
+                    level="WARNING",
+                    step="CAPTCHA",
+                )
+                return False
+
+            if text:
+                await input_loc.click(timeout=5000)
+                await input_loc.fill("")
+                await input_loc.type(text, delay=35)
+                self._last_captcha = (png, text, "ocr")
+                self._log(f"OCR read CAPTCHA as '{text}'; submitting.", step="CAPTCHA")
+                return True
+
+            self._log(
+                f"OCR returned no valid 6-char result (read {n + 1}/{OCR_READ_TRIES}); reloading image.",
+                step="CAPTCHA",
+            )
+            await self._reload_captcha_image(img_loc)
+            await asyncio.sleep(0.8)
+        return False
+
     async def _request_manual_captcha(self, page: Page, mode_cfg: dict) -> bool:
-        """Pause session and wait for manual CAPTCHA entry in dashboard (or visible browser)."""
+        """Solve CAPTCHA via OCR first; otherwise pause session and wait for manual entry
+        in dashboard (or visible browser)."""
+        self._last_captcha = None
         img_loc = page.locator(mode_cfg["captcha_img"]).first
         input_loc = page.locator(mode_cfg["captcha_input"]).first
 
@@ -472,6 +562,17 @@ class IGRPortalBot:
             await input_loc.fill("")
         except Exception:
             pass
+
+        # OCR first; manual dashboard flow is the fallback
+        if (
+            getattr(settings, "ocr_enabled", True)
+            and OCR_AVAILABLE
+            and self._ocr_submissions < OCR_MAX_SUBMISSIONS
+        ):
+            if await self._try_auto_ocr(page, img_loc, input_loc):
+                self._ocr_submissions += 1
+                self._record_captcha_method("ocr")
+                return True
 
         self._log("CAPTCHA detected. Waiting for manual verification from dashboard.", step="CAPTCHA")
         img_bytes = await self._capture_captcha_bytes(page, img_loc)
@@ -498,17 +599,10 @@ class IGRPortalBot:
                     job.captcha_refresh_requested = False
                     db.commit()
                     self._log("Refreshing CAPTCHA image on user request.", step="CAPTCHA")
-                    try:
-                        await img_loc.evaluate(
-                            """(el) => {
-                                const base = el.src.split('&r=')[0];
-                                el.src = base + (base.includes('?') ? '&' : '?') + 'r=' + Date.now();
-                            }"""
-                        )
-                    except Exception:
-                        pass
+                    await self._reload_captcha_image(img_loc)
                     await asyncio.sleep(0.8)
                     refreshed = await self._capture_captcha_bytes(page, img_loc)
+                    img_bytes = refreshed  # keep current so the saved label image matches what the user solved
                     job.captcha_image_base64 = base64.b64encode(refreshed).decode("utf-8")
                     db.commit()
                     continue
@@ -528,6 +622,8 @@ class IGRPortalBot:
         await input_loc.click(timeout=5000)
         await input_loc.fill("")
         await input_loc.type(solution, delay=35)
+        self._last_captcha = (img_bytes, solution, "manual")
+        self._record_captcha_method("manual")
         self._set_status("PROCESSING", captcha_b64=None)
         self._log("CAPTCHA entered; submitting search.", step="CAPTCHA")
         return True
@@ -1026,7 +1122,7 @@ class IGRPortalBot:
                     is_captcha_err, portal_msg = await self._check_portal_error(page)
                     if is_captcha_err:
                         self._log(
-                            f"Portal rejected CAPTCHA ({portal_msg}). Prompting user to retry.",
+                            f"Portal rejected CAPTCHA ({portal_msg}). Retrying with a fresh CAPTCHA.",
                             level="WARNING",
                             step="CAPTCHA",
                         )
@@ -1037,6 +1133,7 @@ class IGRPortalBot:
                             raise ValueError(f"Portal validation error: {portal_msg}")
                         self._set_status("PROCESSING", portal_notice=portal_msg)
                         self._log(f"Portal message: {portal_msg}", level="INFO", step="RESULTS")
+                    self._save_verified_captcha()  # portal accepted it -> label is trustworthy
                     submitted_ok = True
                     break
 

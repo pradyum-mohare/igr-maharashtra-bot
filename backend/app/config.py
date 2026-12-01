@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     job_concurrency: int = 2
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    ocr_enabled: bool = True
 
     @field_validator("database_url", mode="before")
     @classmethod

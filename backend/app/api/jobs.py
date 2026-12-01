@@ -44,6 +44,8 @@ def _to_job_summary(job: SearchJob) -> JobSummaryResponse:
         created_at=job.created_at,
         updated_at=job.updated_at,
         record_count=len(job.records),
+        captcha_method=job.captcha_method,
+        captcha_attempts=job.captcha_attempts or 0,
     )
 
 

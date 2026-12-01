@@ -45,6 +45,8 @@ class SearchJob(Base):
     retry_count = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    captcha_method = Column(String(10), nullable=True)
+    captcha_attempts = Column(Integer, default=0)
 
     logs = relationship(
         "AutomationLog",

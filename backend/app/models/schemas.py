@@ -85,6 +85,8 @@ class JobSummaryResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     record_count: int = 0
+    captcha_method: str | None = None
+    captcha_attempts: int = 0
 
 
 class JobDetailResponse(JobSummaryResponse):
