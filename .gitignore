@@ -25,3 +25,17 @@ frontend/.env*.local
 Thumbs.db
 .vscode/
 .idea/
+
+# Runtime CAPTCHA samples
+backend/captcha_data/
+captcha_data/
+
+# Extra env & TypeScript build cache
+**/.env
+**/.env.*.local
+!**/.env.example
+*.tsbuildinfo
+
+# Test & log artifacts
+.pytest_cache/
+*.log
